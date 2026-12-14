@@ -16,6 +16,10 @@ from flask import send_from_directory, current_app
 from ..models import ComplaintImage
 from ..services.file_service import save_complaint_image
 
+import os
+from ..services.file_service import save_complaint_image, get_upload_dir
+from ..services.vision_service import analyze_complaint_image
+
 complaints_bp = Blueprint("complaints", __name__, url_prefix="/api/complaints")
 
 
@@ -521,7 +525,6 @@ def upload_complaint_image(complaint_id):
     if not complaint:
         return jsonify({"status": "error", "message": "Complaint not found"}), 404
 
-    # Access control: citizen can only upload to their complaint; officers/admin can upload resolution evidence
     if user_role == "citizen" and complaint.citizen_id != user_id:
         return jsonify({"status": "error", "message": "Access denied"}), 403
 
@@ -541,50 +544,38 @@ def upload_complaint_image(complaint_id):
         file_path=file_url
     )
     db.session.add(complaint_image)
+
+    # Run OpenCV + YOLOv8 Computer Vision Pipeline
+    saved_disk_path = os.path.join(get_upload_dir(), unique_filename)
+    vision_result = analyze_complaint_image(saved_disk_path)
+
+    # Log automated AI vision verification into the complaint timeline
+    if vision_result.get("status") == "success":
+        detected_obj = vision_result.get("primary_detected_object")
+        conf = vision_result.get("top_confidence", 0)
+        res_str = vision_result.get("image_metrics", {}).get("resolution", "unknown")
+        audit_note = f"AI Vision Audit: Verified image ({res_str}). Detected: {detected_obj} (conf: {conf})."
+
+        history_entry = ComplaintStatusHistory(
+            complaint_id=complaint.id,
+            status=complaint.status,
+            remarks=audit_note
+        )
+        db.session.add(history_entry)
+
     db.session.commit()
 
     return jsonify({
         "status": "success",
-        "message": "Image uploaded successfully",
+        "message": "Image uploaded and analyzed by Computer Vision",
         "image": {
             "id": complaint_image.id,
             "complaint_id": complaint_image.complaint_id,
             "file_name": complaint_image.file_name,
             "file_path": complaint_image.file_path,
             "uploaded_at": complaint_image.uploaded_at.isoformat() if complaint_image.uploaded_at else None
-        }
-    }), 201
-
-    # Authorization: citizens can only upload to their own complaints; officers/admins can upload resolution proof
-    if user_role == "citizen" and complaint.citizen_id != user_id:
-        return jsonify({"status": "error", "message": "Access denied"}), 403
-
-    if "file" not in request.files:
-        return jsonify({"status": "error", "message": "No file part in request"}), 400
-
-    file = request.files["file"]
-
-    try:
-        image_url = save_complaint_image(file, complaint_id=complaint.id)
-    except ValueError as err:
-        return jsonify({"status": "error", "message": str(err)}), 400
-
-    complaint_image = ComplaintImage(
-        complaint_id=complaint.id,
-        image_url=image_url
-    )
-    db.session.add(complaint_image)
-    db.session.commit()
-
-    return jsonify({
-        "status": "success",
-        "message": "Image uploaded successfully",
-        "image": {
-            "id": complaint_image.id,
-            "complaint_id": complaint_image.complaint_id,
-            "image_url": complaint_image.image_url,
-            "created_at": complaint_image.created_at.isoformat()
-        }
+        },
+        "vision_analysis": vision_result
     }), 201
 
 
@@ -592,6 +583,3 @@ def upload_complaint_image(complaint_id):
 def serve_uploaded_file(filename):
     upload_dir = get_upload_dir()
     return send_from_directory(upload_dir, filename)
-
-from ..services.file_service import save_complaint_image, get_upload_dir
-
